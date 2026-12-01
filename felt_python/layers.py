@@ -2,10 +2,12 @@
 
 import io
 import json
+import math
 import os
 import tempfile
 import time
 import typing
+import urllib.error
 import urllib.request
 import uuid
 
@@ -264,13 +266,17 @@ def get_export_link(
     Vector layers will be downloaded in GPKG format. Raster layers will be GeoTIFFs.
 
     A large layer can take longer to export than the API waits. In that case
-    this keeps polling the export until it finishes, for up to `timeout` seconds.
+    this polls the export until it finishes, giving up `timeout` seconds after
+    the API's first response. `timeout` is a finite, non-negative number of
+    seconds; with 0, only an export the API finishes within its own wait returns.
 
     Raises:
-        ExportFailedError: The export failed.
+        ExportFailedError: Polling found that the export failed.
         ExportTimeoutError: The export didn't finish within `timeout` seconds.
             The export keeps running; the error's `poll_endpoint` reports it.
     """
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError(f"timeout must be finite and non-negative, not {timeout}")
     response = make_request(
         url=LAYER_EXPORT_LINK.format(map_id=map_id, layer_id=layer_id),
         method="GET",
@@ -285,10 +291,10 @@ def get_export_link(
 
 
 def _retry_after(response) -> float:
-    try:
-        return float(response.headers.get("Retry-After"))
-    except (TypeError, ValueError):
-        return EXPORT_POLL_DEFAULT_INTERVAL_SECONDS
+    value = (response.headers.get("Retry-After") or "").strip()
+    if value.isascii() and value.isdigit():
+        return max(int(value), 1)
+    return EXPORT_POLL_DEFAULT_INTERVAL_SECONDS
 
 
 def _wait_for_export(
@@ -296,17 +302,27 @@ def _wait_for_export(
 ) -> str:
     deadline = time.monotonic() + timeout
     while True:
-        status = json.load(
-            make_request(url=poll_endpoint, method="GET", api_token=api_token)
-        )
+        remaining = deadline - time.monotonic() - interval
+        if remaining <= 0:
+            raise ExportTimeoutError(poll_endpoint, timeout)
+        time.sleep(interval)
+        try:
+            status = json.load(
+                make_request(
+                    url=poll_endpoint,
+                    method="GET",
+                    api_token=api_token,
+                    timeout=remaining,
+                )
+            )
+        except (TimeoutError, urllib.error.URLError) as exc:
+            if not isinstance(getattr(exc, "reason", exc), TimeoutError):
+                raise
+            raise ExportTimeoutError(poll_endpoint, timeout) from exc
         if status["status"] == "completed" and status.get("download_url"):
             return status["download_url"]
         if status["status"] == "failed":
             raise ExportFailedError(poll_endpoint)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise ExportTimeoutError(poll_endpoint, timeout)
-        time.sleep(min(interval, remaining))
 
 
 def download_layer(

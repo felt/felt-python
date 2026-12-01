@@ -5,8 +5,10 @@ Unit tests for get_export_link's wait on a slow export. No API token needed.
 import io
 import json
 import os
+import pickle
 import sys
 import unittest
+import urllib.error
 from unittest import mock
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -14,6 +16,9 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from felt_python import ExportFailedError, ExportTimeoutError, get_export_link
 
 POLL_ENDPOINT = "https://felt.com/api/v2/maps/m/layers/l/custom_exports/e"
+PROCESSING = {"status": "processing", "poll_endpoint": POLL_ENDPOINT}
+IN_PROGRESS = {"status": "in_progress", "download_url": None}
+COMPLETED = {"status": "completed", "download_url": "https://files/layer.gpkg"}
 
 
 class Response(io.BytesIO):
@@ -22,83 +27,126 @@ class Response(io.BytesIO):
         self.headers = headers or {}
 
 
-def respond(*responses):
-    return mock.patch(
-        "felt_python.layers.make_request",
-        side_effect=[r if isinstance(r, Response) else Response(r) for r in responses],
-    )
-
-
-class Clock:
-    def __init__(self):
+class FeltExportLinkTest(unittest.TestCase):
+    def setUp(self):
         self.now = 0.0
-        self.sleeps = []
+        self.requests = []
+        for name, fake in (("monotonic", self.monotonic), ("sleep", self.sleep)):
+            patcher = mock.patch(f"felt_python.layers.time.{name}", fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def monotonic(self):
         return self.now
 
     def sleep(self, seconds):
-        self.sleeps.append(seconds)
         self.now += seconds
 
+    def respond(self, *responses):
+        queue = list(responses)
 
-class FeltExportLinkTest(unittest.TestCase):
-    def setUp(self):
-        self.clock = Clock()
-        for name in ("monotonic", "sleep"):
-            patcher = mock.patch(
-                f"felt_python.layers.time.{name}", getattr(self.clock, name)
-            )
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        def make_request(**kwargs):
+            self.requests.append((self.now, kwargs.get("timeout")))
+            result = queue.pop(0)
+            if isinstance(result, BaseException):
+                raise result
+            return result if isinstance(result, Response) else Response(result)
+
+        return mock.patch("felt_python.layers.make_request", side_effect=make_request)
+
+    def request_times(self):
+        return [at for at, _ in self.requests]
 
     def test_returns_the_link_when_the_export_is_ready(self):
-        with respond({"export_link": "https://files/layer.gpkg"}) as request:
+        with self.respond({"export_link": "https://files/layer.gpkg"}):
             self.assertEqual(get_export_link("m", "l"), "https://files/layer.gpkg")
-        self.assertEqual(request.call_count, 1)
+        self.assertEqual(self.request_times(), [0])
 
-    def test_polls_a_slow_export_until_it_completes(self):
-        with respond(
-            Response(
-                {"status": "processing", "poll_endpoint": POLL_ENDPOINT},
-                {"Retry-After": "3"},
-            ),
+    def test_waits_retry_after_before_every_poll(self):
+        with self.respond(
+            Response(PROCESSING, {"Retry-After": "3"}),
             {"status": "pending", "download_url": None},
-            {"status": "in_progress", "download_url": None},
-            {"status": "completed", "download_url": "https://files/layer.gpkg"},
+            IN_PROGRESS,
+            COMPLETED,
         ) as request:
             self.assertEqual(get_export_link("m", "l"), "https://files/layer.gpkg")
         self.assertEqual(request.call_args.kwargs["url"], POLL_ENDPOINT)
-        self.assertEqual(self.clock.sleeps, [3.0, 3.0])
+        self.assertEqual(self.request_times(), [0, 3, 6, 9])
 
-    def test_polls_every_five_seconds_without_retry_after(self):
-        with respond(
-            {"status": "processing", "poll_endpoint": POLL_ENDPOINT},
-            {"status": "pending", "download_url": None},
-            {"status": "completed", "download_url": "https://files/layer.gpkg"},
+    def test_polls_every_five_seconds_without_a_usable_retry_after(self):
+        for value in (
+            None,
+            "",
+            "-1",
+            "nan",
+            "inf",
+            "1.5",
+            "Wed, 21 Oct 2026 07:28:00 GMT",
         ):
-            self.assertEqual(get_export_link("m", "l"), "https://files/layer.gpkg")
-        self.assertEqual(self.clock.sleeps, [5.0])
+            with self.subTest(value=value):
+                self.now, self.requests = 0.0, []
+                headers = {} if value is None else {"Retry-After": value}
+                with self.respond(Response(PROCESSING, headers), COMPLETED):
+                    get_export_link("m", "l")
+                self.assertEqual(self.request_times(), [0, 5])
+
+    def test_waits_at_least_a_second_between_polls(self):
+        with self.respond(Response(PROCESSING, {"Retry-After": "0"}), COMPLETED):
+            get_export_link("m", "l")
+        self.assertEqual(self.request_times(), [0, 1])
 
     def test_raises_when_the_export_fails(self):
-        with respond(
-            {"status": "processing", "poll_endpoint": POLL_ENDPOINT},
-            {"status": "failed", "download_url": None},
-        ):
+        with self.respond(PROCESSING, {"status": "failed", "download_url": None}):
             with self.assertRaises(ExportFailedError) as raised:
                 get_export_link("m", "l")
         self.assertEqual(raised.exception.poll_endpoint, POLL_ENDPOINT)
 
-    def test_raises_with_the_poll_endpoint_after_the_timeout(self):
-        in_progress = {"status": "in_progress", "download_url": None}
-        with respond(
-            {"status": "processing", "poll_endpoint": POLL_ENDPOINT},
-            *[in_progress] * 5,
-        ):
+    def test_gives_up_before_a_poll_would_pass_the_timeout(self):
+        with self.respond(PROCESSING, IN_PROGRESS, IN_PROGRESS, IN_PROGRESS):
             with self.assertRaises(ExportTimeoutError) as raised:
-                get_export_link("m", "l", timeout=5)
+                get_export_link("m", "l", timeout=12)
         self.assertEqual(raised.exception.poll_endpoint, POLL_ENDPOINT)
-        self.assertEqual(self.clock.now, 5)
+        self.assertEqual(self.requests, [(0, None), (5, 7), (10, 2)])
+        self.assertEqual(self.now, 10)
+
+    def test_timeout_zero_does_not_poll(self):
+        with self.respond(PROCESSING):
+            with self.assertRaises(ExportTimeoutError):
+                get_export_link("m", "l", timeout=0)
+        self.assertEqual(self.request_times(), [0])
+
+    def test_rejects_an_invalid_timeout_before_exporting(self):
+        for timeout in (-1, float("nan"), float("inf")):
+            with self.subTest(timeout=timeout):
+                with self.respond() as request:
+                    with self.assertRaises(ValueError):
+                        get_export_link("m", "l", timeout=timeout)
+                request.assert_not_called()
+
+    def test_a_stalled_poll_raises_the_export_timeout(self):
+        for stall in (TimeoutError(), urllib.error.URLError(TimeoutError())):
+            with self.subTest(stall=stall):
+                with self.respond(PROCESSING, stall):
+                    with self.assertRaises(ExportTimeoutError) as raised:
+                        get_export_link("m", "l")
+                self.assertEqual(raised.exception.poll_endpoint, POLL_ENDPOINT)
+
+    def test_other_poll_errors_pass_through(self):
+        error = urllib.error.URLError("connection refused")
+        with self.respond(PROCESSING, error):
+            with self.assertRaises(urllib.error.URLError) as raised:
+                get_export_link("m", "l")
+        self.assertIs(raised.exception, error)
+
+    def test_export_errors_survive_pickling(self):
+        for error in (
+            ExportFailedError(POLL_ENDPOINT),
+            ExportTimeoutError(POLL_ENDPOINT, 600),
+        ):
+            with self.subTest(error=type(error).__name__):
+                copy = pickle.loads(pickle.dumps(error))
+                self.assertEqual(copy.poll_endpoint, POLL_ENDPOINT)
+                self.assertEqual(str(copy), str(error))
 
 
 if __name__ == "__main__":
