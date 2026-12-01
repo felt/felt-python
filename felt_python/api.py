@@ -25,6 +25,7 @@ def make_request(
     method: typing.Literal["GET", "POST", "PATCH", "DELETE"],
     json: dict | list | None = None,
     api_token: str | None = None,
+    timeout: float | None = None,
 ) -> http.client.HTTPResponse:
     """Basic wrapper for requests that adds auth"""
     if not api_token:
@@ -52,4 +53,6 @@ def make_request(
         headers["Content-Type"] = "application/json"
 
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    return urllib.request.urlopen(request)
+    if timeout is None:
+        return urllib.request.urlopen(request)
+    return urllib.request.urlopen(request, timeout=timeout)

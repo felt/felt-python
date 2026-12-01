@@ -2,15 +2,19 @@
 
 import io
 import json
+import math
 import os
 import tempfile
+import time
 import typing
+import urllib.error
 import urllib.request
 import uuid
 
 from urllib.parse import urljoin
 
 from .api import make_request, BASE_URL
+from .exceptions import ExportFailedError, ExportTimeoutError
 from .util import deprecated
 
 
@@ -26,6 +30,9 @@ LAYER_CUSTOM_EXPORT_STATUS = urljoin(
     BASE_URL, "maps/{map_id}/layers/{layer_id}/custom_exports/{export_id}"
 )
 LAYER_DUPLICATE = urljoin(BASE_URL, "duplicate_layers")
+
+EXPORT_WAIT_TIMEOUT_SECONDS = 600
+EXPORT_POLL_DEFAULT_INTERVAL_SECONDS = 5.0
 
 
 def list_layers(map_id: str, api_token: str | None = None):
@@ -252,17 +259,76 @@ def get_export_link(
     map_id: str,
     layer_id: str,
     api_token: str | None = None,
+    timeout: float = EXPORT_WAIT_TIMEOUT_SECONDS,
 ):
     """Get a download link for a layer
 
     Vector layers will be downloaded in GPKG format. Raster layers will be GeoTIFFs.
+
+    A large layer can take longer to export than the API waits. In that case
+    this polls the export until it finishes, starting no poll after `timeout`
+    seconds from the API's first response. A poll already in flight can finish
+    after that. `timeout` is a finite, non-negative number of seconds; with 0,
+    only an export the API finishes within its own wait returns.
+
+    Raises:
+        ExportFailedError: Polling found that the export failed.
+        ExportTimeoutError: `timeout` left no time for another poll. The
+            export may still be running; the error's `poll_endpoint` reports it.
     """
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError(f"timeout must be finite and non-negative, not {timeout}")
     response = make_request(
         url=LAYER_EXPORT_LINK.format(map_id=map_id, layer_id=layer_id),
         method="GET",
         api_token=api_token,
     )
-    return json.load(response)["export_link"]
+    body = json.load(response)
+    if response.status == 202:
+        return _wait_for_export(
+            body["poll_endpoint"], _retry_after(response), api_token, timeout
+        )
+    return body["export_link"]
+
+
+def _retry_after(response) -> float:
+    value = (response.headers.get("Retry-After") or "").strip()
+    if not (value.isascii() and value.isdigit()):
+        return EXPORT_POLL_DEFAULT_INTERVAL_SECONDS
+    value = value.lstrip("0") or "0"
+    if len(value) > 9:
+        return math.inf
+    return max(int(value), 1)
+
+
+def _wait_for_export(
+    poll_endpoint: str, interval: float, api_token: str | None, timeout: float
+) -> str:
+    deadline = time.monotonic() + timeout
+    while True:
+        if time.monotonic() + interval >= deadline:
+            raise ExportTimeoutError(poll_endpoint, timeout)
+        time.sleep(interval)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ExportTimeoutError(poll_endpoint, timeout)
+        try:
+            status = json.load(
+                make_request(
+                    url=poll_endpoint,
+                    method="GET",
+                    api_token=api_token,
+                    timeout=remaining,
+                )
+            )
+        except (TimeoutError, urllib.error.URLError) as exc:
+            if not isinstance(getattr(exc, "reason", exc), TimeoutError):
+                raise
+            raise ExportTimeoutError(poll_endpoint, timeout) from exc
+        if status["status"] == "completed" and status.get("download_url"):
+            return status["download_url"]
+        if status["status"] == "failed":
+            raise ExportFailedError(poll_endpoint)
 
 
 def download_layer(
@@ -270,14 +336,16 @@ def download_layer(
     layer_id: str,
     file_name: str | None = None,
     api_token: str | None = None,
+    timeout: float = EXPORT_WAIT_TIMEOUT_SECONDS,
 ) -> str:
     """Download a layer to a file.
 
     Vector layers will be downloaded in GPKG format. Raster layers will be GeoTIFFs.
     If a specific file name is not provided, the default file name will be saved to
-    the current working directory.
+    the current working directory. Waits up to `timeout` seconds for a slow export,
+    as `get_export_link` does.
     """
-    export_link = get_export_link(map_id, layer_id, api_token)
+    export_link = get_export_link(map_id, layer_id, api_token, timeout)
     with urllib.request.urlopen(export_link) as response:
         if file_name is None:
             parsed_url = urllib.parse.urlparse(response.url)
