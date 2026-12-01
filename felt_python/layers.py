@@ -295,6 +295,7 @@ def _retry_after(response) -> float:
     value = (response.headers.get("Retry-After") or "").strip()
     if not (value.isascii() and value.isdigit()):
         return EXPORT_POLL_DEFAULT_INTERVAL_SECONDS
+    value = value.lstrip("0") or "0"
     if len(value) > 9:
         return math.inf
     return max(int(value), 1)

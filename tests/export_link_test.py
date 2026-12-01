@@ -107,6 +107,21 @@ class FeltExportLinkTest(unittest.TestCase):
                         get_export_link("m", "l")
                 self.assertEqual(self.request_times(), [0])
 
+    def test_ignores_leading_zeros_in_retry_after(self):
+        for value, first_poll in (("0000000003", 3), ("0000000000", 1)):
+            with self.subTest(value=value):
+                self.now, self.requests = 0.0, []
+                headers = {"Retry-After": value}
+                with self.respond(Response(PROCESSING, headers), COMPLETED):
+                    get_export_link("m", "l")
+                self.assertEqual(self.request_times(), [0, first_poll])
+
+    def test_a_nine_digit_retry_after_is_still_a_delay(self):
+        headers = {"Retry-After": "999999999"}
+        with self.respond(Response(PROCESSING, headers), COMPLETED):
+            get_export_link("m", "l", timeout=2 * 10**9)
+        self.assertEqual(self.request_times(), [0, 999999999])
+
     def test_waits_at_least_a_second_between_polls(self):
         with self.respond(Response(PROCESSING, {"Retry-After": "0"}), COMPLETED):
             get_export_link("m", "l")
@@ -140,6 +155,13 @@ class FeltExportLinkTest(unittest.TestCase):
                 get_export_link("m", "l", timeout=6)
         self.assertEqual(self.request_times(), [0])
         self.assertEqual(self.now, 7)
+
+    def test_does_not_poll_after_waking_exactly_at_the_timeout(self):
+        self.oversleep = 1
+        with self.respond(PROCESSING):
+            with self.assertRaises(ExportTimeoutError):
+                get_export_link("m", "l", timeout=6)
+        self.assertEqual(self.request_times(), [0])
 
     def test_timeout_zero_does_not_poll(self):
         with self.respond(PROCESSING):
