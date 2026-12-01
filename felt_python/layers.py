@@ -284,11 +284,11 @@ def get_export_link(
         api_token=api_token,
     )
     body = json.load(response)
-    if "export_link" in body:
-        return body["export_link"]
-    return _wait_for_export(
-        body["poll_endpoint"], _retry_after(response), api_token, timeout
-    )
+    if response.status == 202:
+        return _wait_for_export(
+            body["poll_endpoint"], _retry_after(response), api_token, timeout
+        )
+    return body["export_link"]
 
 
 def _retry_after(response) -> float:

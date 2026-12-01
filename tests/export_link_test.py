@@ -22,9 +22,14 @@ COMPLETED = {"status": "completed", "download_url": "https://files/layer.gpkg"}
 
 
 class Response(io.BytesIO):
-    def __init__(self, body, headers=None):
+    def __init__(self, body, headers=None, status=200):
         super().__init__(json.dumps(body).encode())
         self.headers = headers or {}
+        self.status = status
+
+
+def processing(headers=None):
+    return Response(PROCESSING, headers, status=202)
 
 
 class FeltExportLinkTest(unittest.TestCase):
@@ -65,7 +70,7 @@ class FeltExportLinkTest(unittest.TestCase):
 
     def test_waits_retry_after_before_every_poll(self):
         with self.respond(
-            Response(PROCESSING, {"Retry-After": "3"}),
+            processing({"Retry-After": "3"}),
             {"status": "pending", "download_url": None},
             IN_PROGRESS,
             COMPLETED,
@@ -88,12 +93,12 @@ class FeltExportLinkTest(unittest.TestCase):
             with self.subTest(value=value):
                 self.now, self.requests = 0.0, []
                 headers = {} if value is None else {"Retry-After": value}
-                with self.respond(Response(PROCESSING, headers), COMPLETED):
+                with self.respond(processing(headers), COMPLETED):
                     get_export_link("m", "l")
                 self.assertEqual(self.request_times(), [0, 5])
 
     def test_strips_whitespace_around_retry_after(self):
-        with self.respond(Response(PROCESSING, {"Retry-After": " 3 "}), COMPLETED):
+        with self.respond(processing({"Retry-After": " 3 "}), COMPLETED):
             get_export_link("m", "l")
         self.assertEqual(self.request_times(), [0, 3])
 
@@ -102,7 +107,7 @@ class FeltExportLinkTest(unittest.TestCase):
             with self.subTest(digits=digits):
                 self.now, self.requests = 0.0, []
                 headers = {"Retry-After": "9" * digits}
-                with self.respond(Response(PROCESSING, headers)):
+                with self.respond(processing(headers)):
                     with self.assertRaises(ExportTimeoutError):
                         get_export_link("m", "l")
                 self.assertEqual(self.request_times(), [0])
@@ -112,29 +117,29 @@ class FeltExportLinkTest(unittest.TestCase):
             with self.subTest(value=value):
                 self.now, self.requests = 0.0, []
                 headers = {"Retry-After": value}
-                with self.respond(Response(PROCESSING, headers), COMPLETED):
+                with self.respond(processing(headers), COMPLETED):
                     get_export_link("m", "l")
                 self.assertEqual(self.request_times(), [0, first_poll])
 
     def test_a_nine_digit_retry_after_is_still_a_delay(self):
         headers = {"Retry-After": "999999999"}
-        with self.respond(Response(PROCESSING, headers), COMPLETED):
+        with self.respond(processing(headers), COMPLETED):
             get_export_link("m", "l", timeout=2 * 10**9)
         self.assertEqual(self.request_times(), [0, 999999999])
 
     def test_waits_at_least_a_second_between_polls(self):
-        with self.respond(Response(PROCESSING, {"Retry-After": "0"}), COMPLETED):
+        with self.respond(processing({"Retry-After": "0"}), COMPLETED):
             get_export_link("m", "l")
         self.assertEqual(self.request_times(), [0, 1])
 
     def test_raises_when_the_export_fails(self):
-        with self.respond(PROCESSING, {"status": "failed", "download_url": None}):
+        with self.respond(processing(), {"status": "failed", "download_url": None}):
             with self.assertRaises(ExportFailedError) as raised:
                 get_export_link("m", "l")
         self.assertEqual(raised.exception.poll_endpoint, POLL_ENDPOINT)
 
     def test_gives_up_before_a_poll_would_pass_the_timeout(self):
-        with self.respond(PROCESSING, IN_PROGRESS, IN_PROGRESS, IN_PROGRESS):
+        with self.respond(processing(), IN_PROGRESS, IN_PROGRESS, IN_PROGRESS):
             with self.assertRaises(ExportTimeoutError) as raised:
                 get_export_link("m", "l", timeout=12)
         self.assertEqual(raised.exception.poll_endpoint, POLL_ENDPOINT)
@@ -142,7 +147,7 @@ class FeltExportLinkTest(unittest.TestCase):
         self.assertEqual(self.now, 10)
 
     def test_a_timeout_equal_to_the_interval_does_not_poll(self):
-        with self.respond(PROCESSING):
+        with self.respond(processing()):
             with self.assertRaises(ExportTimeoutError):
                 get_export_link("m", "l", timeout=5)
         self.assertEqual(self.request_times(), [0])
@@ -150,7 +155,7 @@ class FeltExportLinkTest(unittest.TestCase):
 
     def test_does_not_poll_after_oversleeping_the_timeout(self):
         self.oversleep = 2
-        with self.respond(PROCESSING):
+        with self.respond(processing()):
             with self.assertRaises(ExportTimeoutError):
                 get_export_link("m", "l", timeout=6)
         self.assertEqual(self.request_times(), [0])
@@ -158,13 +163,13 @@ class FeltExportLinkTest(unittest.TestCase):
 
     def test_does_not_poll_after_waking_exactly_at_the_timeout(self):
         self.oversleep = 1
-        with self.respond(PROCESSING):
+        with self.respond(processing()):
             with self.assertRaises(ExportTimeoutError):
                 get_export_link("m", "l", timeout=6)
         self.assertEqual(self.request_times(), [0])
 
     def test_timeout_zero_does_not_poll(self):
-        with self.respond(PROCESSING):
+        with self.respond(processing()):
             with self.assertRaises(ExportTimeoutError):
                 get_export_link("m", "l", timeout=0)
         self.assertEqual(self.request_times(), [0])
@@ -180,14 +185,14 @@ class FeltExportLinkTest(unittest.TestCase):
     def test_a_stalled_poll_raises_the_export_timeout(self):
         for stall in (TimeoutError(), urllib.error.URLError(TimeoutError())):
             with self.subTest(stall=stall):
-                with self.respond(PROCESSING, stall):
+                with self.respond(processing(), stall):
                     with self.assertRaises(ExportTimeoutError) as raised:
                         get_export_link("m", "l")
                 self.assertEqual(raised.exception.poll_endpoint, POLL_ENDPOINT)
 
     def test_other_poll_errors_pass_through(self):
         error = urllib.error.URLError("connection refused")
-        with self.respond(PROCESSING, error):
+        with self.respond(processing(), error):
             with self.assertRaises(urllib.error.URLError) as raised:
                 get_export_link("m", "l")
         self.assertIs(raised.exception, error)
