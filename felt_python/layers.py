@@ -30,8 +30,7 @@ LAYER_CUSTOM_EXPORT_STATUS = urljoin(
 LAYER_DUPLICATE = urljoin(BASE_URL, "duplicate_layers")
 
 EXPORT_WAIT_TIMEOUT_SECONDS = 600
-EXPORT_POLL_INITIAL_INTERVAL_SECONDS = 2.0
-EXPORT_POLL_MAX_INTERVAL_SECONDS = 15.0
+EXPORT_POLL_DEFAULT_INTERVAL_SECONDS = 5.0
 
 
 def list_layers(map_id: str, api_token: str | None = None):
@@ -280,12 +279,22 @@ def get_export_link(
     body = json.load(response)
     if "export_link" in body:
         return body["export_link"]
-    return _wait_for_export(body["poll_endpoint"], api_token, timeout)
+    return _wait_for_export(
+        body["poll_endpoint"], _retry_after(response), api_token, timeout
+    )
 
 
-def _wait_for_export(poll_endpoint: str, api_token: str | None, timeout: float) -> str:
+def _retry_after(response) -> float:
+    try:
+        return float(response.headers.get("Retry-After"))
+    except (TypeError, ValueError):
+        return EXPORT_POLL_DEFAULT_INTERVAL_SECONDS
+
+
+def _wait_for_export(
+    poll_endpoint: str, interval: float, api_token: str | None, timeout: float
+) -> str:
     deadline = time.monotonic() + timeout
-    interval = EXPORT_POLL_INITIAL_INTERVAL_SECONDS
     while True:
         status = json.load(
             make_request(url=poll_endpoint, method="GET", api_token=api_token)
@@ -298,7 +307,6 @@ def _wait_for_export(poll_endpoint: str, api_token: str | None, timeout: float) 
         if remaining <= 0:
             raise ExportTimeoutError(poll_endpoint, timeout)
         time.sleep(min(interval, remaining))
-        interval = min(interval * 1.5, EXPORT_POLL_MAX_INTERVAL_SECONDS)
 
 
 def download_layer(

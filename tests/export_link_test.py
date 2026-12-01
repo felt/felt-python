@@ -16,10 +16,16 @@ from felt_python import ExportFailedError, ExportTimeoutError, get_export_link
 POLL_ENDPOINT = "https://felt.com/api/v2/maps/m/layers/l/custom_exports/e"
 
 
-def respond(*bodies):
+class Response(io.BytesIO):
+    def __init__(self, body, headers=None):
+        super().__init__(json.dumps(body).encode())
+        self.headers = headers or {}
+
+
+def respond(*responses):
     return mock.patch(
         "felt_python.layers.make_request",
-        side_effect=[io.BytesIO(json.dumps(body).encode()) for body in bodies],
+        side_effect=[r if isinstance(r, Response) else Response(r) for r in responses],
     )
 
 
@@ -53,14 +59,26 @@ class FeltExportLinkTest(unittest.TestCase):
 
     def test_polls_a_slow_export_until_it_completes(self):
         with respond(
-            {"status": "processing", "poll_endpoint": POLL_ENDPOINT},
+            Response(
+                {"status": "processing", "poll_endpoint": POLL_ENDPOINT},
+                {"Retry-After": "3"},
+            ),
             {"status": "pending", "download_url": None},
             {"status": "in_progress", "download_url": None},
             {"status": "completed", "download_url": "https://files/layer.gpkg"},
         ) as request:
             self.assertEqual(get_export_link("m", "l"), "https://files/layer.gpkg")
         self.assertEqual(request.call_args.kwargs["url"], POLL_ENDPOINT)
-        self.assertEqual(self.clock.sleeps, [2.0, 3.0])
+        self.assertEqual(self.clock.sleeps, [3.0, 3.0])
+
+    def test_polls_every_five_seconds_without_retry_after(self):
+        with respond(
+            {"status": "processing", "poll_endpoint": POLL_ENDPOINT},
+            {"status": "pending", "download_url": None},
+            {"status": "completed", "download_url": "https://files/layer.gpkg"},
+        ):
+            self.assertEqual(get_export_link("m", "l"), "https://files/layer.gpkg")
+        self.assertEqual(self.clock.sleeps, [5.0])
 
     def test_raises_when_the_export_fails(self):
         with respond(
