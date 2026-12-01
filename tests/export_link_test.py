@@ -30,6 +30,7 @@ class Response(io.BytesIO):
 class FeltExportLinkTest(unittest.TestCase):
     def setUp(self):
         self.now = 0.0
+        self.oversleep = 0.0
         self.requests = []
         for name, fake in (("monotonic", self.monotonic), ("sleep", self.sleep)):
             patcher = mock.patch(f"felt_python.layers.time.{name}", fake)
@@ -40,7 +41,7 @@ class FeltExportLinkTest(unittest.TestCase):
         return self.now
 
     def sleep(self, seconds):
-        self.now += seconds
+        self.now += seconds + self.oversleep
 
     def respond(self, *responses):
         queue = list(responses)
@@ -82,6 +83,7 @@ class FeltExportLinkTest(unittest.TestCase):
             "inf",
             "1.5",
             "Wed, 21 Oct 2026 07:28:00 GMT",
+            "\uff13",
         ):
             with self.subTest(value=value):
                 self.now, self.requests = 0.0, []
@@ -89,6 +91,21 @@ class FeltExportLinkTest(unittest.TestCase):
                 with self.respond(Response(PROCESSING, headers), COMPLETED):
                     get_export_link("m", "l")
                 self.assertEqual(self.request_times(), [0, 5])
+
+    def test_strips_whitespace_around_retry_after(self):
+        with self.respond(Response(PROCESSING, {"Retry-After": " 3 "}), COMPLETED):
+            get_export_link("m", "l")
+        self.assertEqual(self.request_times(), [0, 3])
+
+    def test_a_huge_retry_after_leaves_no_time_to_poll(self):
+        for digits in (10, 310, 4301):
+            with self.subTest(digits=digits):
+                self.now, self.requests = 0.0, []
+                headers = {"Retry-After": "9" * digits}
+                with self.respond(Response(PROCESSING, headers)):
+                    with self.assertRaises(ExportTimeoutError):
+                        get_export_link("m", "l")
+                self.assertEqual(self.request_times(), [0])
 
     def test_waits_at_least_a_second_between_polls(self):
         with self.respond(Response(PROCESSING, {"Retry-After": "0"}), COMPLETED):
@@ -108,6 +125,21 @@ class FeltExportLinkTest(unittest.TestCase):
         self.assertEqual(raised.exception.poll_endpoint, POLL_ENDPOINT)
         self.assertEqual(self.requests, [(0, None), (5, 7), (10, 2)])
         self.assertEqual(self.now, 10)
+
+    def test_a_timeout_equal_to_the_interval_does_not_poll(self):
+        with self.respond(PROCESSING):
+            with self.assertRaises(ExportTimeoutError):
+                get_export_link("m", "l", timeout=5)
+        self.assertEqual(self.request_times(), [0])
+        self.assertEqual(self.now, 0)
+
+    def test_does_not_poll_after_oversleeping_the_timeout(self):
+        self.oversleep = 2
+        with self.respond(PROCESSING):
+            with self.assertRaises(ExportTimeoutError):
+                get_export_link("m", "l", timeout=6)
+        self.assertEqual(self.request_times(), [0])
+        self.assertEqual(self.now, 7)
 
     def test_timeout_zero_does_not_poll(self):
         with self.respond(PROCESSING):

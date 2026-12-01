@@ -266,14 +266,15 @@ def get_export_link(
     Vector layers will be downloaded in GPKG format. Raster layers will be GeoTIFFs.
 
     A large layer can take longer to export than the API waits. In that case
-    this polls the export until it finishes, giving up `timeout` seconds after
-    the API's first response. `timeout` is a finite, non-negative number of
-    seconds; with 0, only an export the API finishes within its own wait returns.
+    this polls the export until it finishes, starting no poll after `timeout`
+    seconds from the API's first response. A poll already in flight can finish
+    after that. `timeout` is a finite, non-negative number of seconds; with 0,
+    only an export the API finishes within its own wait returns.
 
     Raises:
         ExportFailedError: Polling found that the export failed.
-        ExportTimeoutError: The export didn't finish within `timeout` seconds.
-            The export keeps running; the error's `poll_endpoint` reports it.
+        ExportTimeoutError: `timeout` left no time for another poll. The
+            export may still be running; the error's `poll_endpoint` reports it.
     """
     if not math.isfinite(timeout) or timeout < 0:
         raise ValueError(f"timeout must be finite and non-negative, not {timeout}")
@@ -292,9 +293,11 @@ def get_export_link(
 
 def _retry_after(response) -> float:
     value = (response.headers.get("Retry-After") or "").strip()
-    if value.isascii() and value.isdigit():
-        return max(int(value), 1)
-    return EXPORT_POLL_DEFAULT_INTERVAL_SECONDS
+    if not (value.isascii() and value.isdigit()):
+        return EXPORT_POLL_DEFAULT_INTERVAL_SECONDS
+    if len(value) > 9:
+        return math.inf
+    return max(int(value), 1)
 
 
 def _wait_for_export(
@@ -302,10 +305,12 @@ def _wait_for_export(
 ) -> str:
     deadline = time.monotonic() + timeout
     while True:
-        remaining = deadline - time.monotonic() - interval
-        if remaining <= 0:
+        if time.monotonic() + interval >= deadline:
             raise ExportTimeoutError(poll_endpoint, timeout)
         time.sleep(interval)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ExportTimeoutError(poll_endpoint, timeout)
         try:
             status = json.load(
                 make_request(

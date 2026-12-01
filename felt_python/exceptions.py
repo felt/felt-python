@@ -26,6 +26,6 @@ class ExportTimeoutError(Exception):
 
     def __str__(self):
         return (
-            f"The export didn't finish within {self.timeout:g} seconds. "
-            f"Poll {self.poll_endpoint} to keep waiting."
+            f"The {self.timeout:g} second timeout left no time for another poll "
+            f"of the export. Poll {self.poll_endpoint} to keep waiting."
         )
